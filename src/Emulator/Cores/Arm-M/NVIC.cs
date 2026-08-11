@@ -951,6 +951,28 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         public bool MaskedInterruptPresent { get { return maskedInterruptPresent; } }
 
+        /// <summary>
+        /// Whether any exception is in the pending state, enabled or not.
+        ///
+        /// Distinct from <see cref="MaskedInterruptPresent"/>, which asks whether
+        /// there is a pending exception this CPU would accept. SEVONPEND is
+        /// specified against the former: DDI0403E B1.5.17 makes the event depend
+        /// on an exception entering the pending state, without qualifying it by
+        /// whether the exception is enabled. Firmware relies on that - setting
+        /// SEVONPEND, sleeping on WFE and then reading ISPR to handle the source
+        /// in thread mode, with the interrupt deliberately left disabled.
+        /// </summary>
+        public bool AnyInterruptPending
+        {
+            get
+            {
+                lock(irqs)
+                {
+                    return pendingIRQs.Count > 0;
+                }
+            }
+        }
+
         public bool PauseInsteadOfReset { get; set; }
 
         public ulong Frequency

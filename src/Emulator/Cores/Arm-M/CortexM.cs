@@ -1003,6 +1003,12 @@ namespace Antmicro.Renode.Peripherals.CPU
         }
 
         [Export]
+        private int PendingIRQ()
+        {
+            return nvic.AnyInterruptPending ? 1 : 0;
+        }
+
+        [Export]
         private void OnBASEPRIWrite(int value, uint secure)
         {
             if(secure > 0)
