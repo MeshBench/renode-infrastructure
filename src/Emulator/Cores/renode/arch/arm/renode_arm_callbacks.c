@@ -22,6 +22,10 @@ EXTERNAL_AS(void, OnLockupStateChange, tlib_on_lockup_state_change, int32_t)
 EXTERNAL_AS(int32_t, FindPendingIRQ, tlib_nvic_find_pending_irq)
 EXTERNAL_AS(void, OnBASEPRIWrite, tlib_nvic_write_basepri, int32_t, uint32_t)
 EXTERNAL_AS(int32_t, PendingMaskedIRQ, tlib_nvic_get_pending_masked_irq)
+//  Any exception pending, enabled or not - the question SEVONPEND asks. Without
+//  this line tlib links the default stub, which answers zero, and the whole fix
+//  silently does nothing.
+EXTERNAL_AS(int32_t, PendingIRQ, tlib_nvic_get_pending_irq)
 EXTERNAL_AS(uint32_t, HasEnabledTrustZone, tlib_has_enabled_trustzone)
 EXTERNAL_AS(uint32_t, InterruptTargetsSecure, tlib_nvic_interrupt_targets_secure, int32_t)
 EXTERNAL_AS(int32_t, CustomIdauHandler, tlib_custom_idau_handler, voidptr, voidptr, voidptr)
