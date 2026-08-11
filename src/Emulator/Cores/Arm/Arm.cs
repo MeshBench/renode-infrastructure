@@ -81,6 +81,21 @@ namespace Antmicro.Renode.Peripherals.CPU
         public void SetEventFlag(bool value)
         {
             TlibSetEventFlag(value ? 1 : 0);
+            if(value)
+            {
+                // Setting the flag is not enough to wake a CPU already sleeping
+                // on WFE. The only thing that wakes one is sleeper.Interrupt(),
+                // and the only caller is OnGPIO - which the NVIC reaches by
+                // asserting the interrupt line. A disabled interrupt never
+                // asserts it, so an event raised for a pending-but-disabled
+                // interrupt landed on a CPU nobody woke, and it slept for ever
+                // with its wake condition already true.
+                //
+                // That is exactly the SEVONPEND case: the interrupt is left
+                // disabled on purpose, because the firmware means to read ISPR
+                // and handle the source in thread mode rather than take it.
+                sleeper.Interrupt();
+            }
         }
 
         public override void Dispose()
