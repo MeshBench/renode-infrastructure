@@ -1,4 +1,4 @@
 [submodule "src/Emulator/Cores/tlib"]
 	path = src/Emulator/Cores/tlib
-	url = https://github.com/A13xB0/tlib.git
+	url = https://github.com/MeshBench/tlib.git
 	branch = sevonpend-any-pending
