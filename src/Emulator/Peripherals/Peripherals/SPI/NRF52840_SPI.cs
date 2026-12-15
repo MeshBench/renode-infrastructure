@@ -244,7 +244,15 @@ namespace Antmicro.Renode.Peripherals.SPI
                     {
                         if(val)
                         {
-                            machine.LocalTimeSource.ExecuteInNearestSyncedState(__ => ExecuteTransaction());
+                            // Now, not at the next synchronisation point. The
+                            // hardware moves a few bytes at 8 MHz in microseconds,
+                            // while the next synced state is the end of the
+                            // current quantum: up to a millisecond away at the
+                            // quantum MeshBench runs at. Firmware waiting on
+                            // EVENTS_END (RadioLib's every radio command) spun on
+                            // it for that long, which was 98% of all reads the
+                            // CPU made and most of the time the machine took.
+                            ExecuteTransaction();
                         }
                     })
                     .WithReservedBits(1, 31)
