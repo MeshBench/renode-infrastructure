@@ -490,6 +490,13 @@ namespace Antmicro.Renode.Peripherals.Bus
         public bool IsAddressRangeLocked(Range range, IPeripheral context = null)
         {
             // The locked range is either mapped for the CPU context, or globally (that is the reason for the OR)
+            // Nothing has ever been locked on most machines, and this is asked on
+            // every access the CPU makes: two locked dictionary lookups to find
+            // empty collections.
+            if(!anyRangeLocked)
+            {
+                return false;
+            }
             return (lockedRangesCollectionByContext.TryGetValue(context, initiatorState: null, out var collection) && collection.ContainsOverlappingRange(range))
                 || lockedRangesCollectionByContext[null].ContainsOverlappingRange(range);
         }
@@ -527,6 +534,7 @@ namespace Antmicro.Renode.Peripherals.Bus
                     {
                         if(locked)
                         {
+                            anyRangeLocked = true;
                             collection.Add(range);
                         }
                         else
@@ -2456,7 +2464,12 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         private bool TryGetTag(ulong address, out TagEntry? foundTag)
         {
-            var tagIdx = tags.Keys.BinarySearch(r => address.CompareTo(r.StartAddress));
+            if(tags.Count == 0)
+            {
+                foundTag = null;
+                return false;
+            }
+            var tagIdx = BinarySearchTagStart(tags.Keys, address);
             if(tagIdx >= 0)
             {
                 // Direct hit - the address is the start address of a tag
@@ -2479,6 +2492,32 @@ namespace Antmicro.Renode.Peripherals.Bus
             // The earlier tag ends before the address
             foundTag = null;
             return false;
+        }
+
+        // The same answer as Misc.BinarySearch with a comparer on the start
+        // address, without the closure it would allocate on every access.
+        private static int BinarySearchTagStart(IList<Range> keys, ulong address)
+        {
+            int first = 0;
+            int last = keys.Count;
+            while(first < last)
+            {
+                var mid = first + (last - first) / 2;
+                var c = address.CompareTo(keys[mid].StartAddress);
+                if(c == 0)
+                {
+                    return mid;
+                }
+                if(c > 0)
+                {
+                    first = mid + 1;
+                }
+                else
+                {
+                    last = mid;
+                }
+            }
+            return ~first;
         }
 
         private string EnterTag(string str, TagEntry tag)
@@ -2619,6 +2658,9 @@ namespace Antmicro.Renode.Peripherals.Bus
 
         private ContextKeyDictionary<PeripheralCollection, IReadOnlyPeripheralCollection> peripheralsCollectionByContext;
         private ContextKeyDictionary<MinimalRangesCollection, IReadOnlyMinimalRangesCollection> lockedRangesCollectionByContext;
+        // Set the first time a range is locked and never cleared: an unlock
+        // leaves the full check in place, which is only slower.
+        private volatile bool anyRangeLocked;
         private readonly List<BinaryFingerprint> binaryFingerprints;
 
         private readonly LRUCache<Tuple<ICPU, ulong>, Tuple<string, Symbol>> pcCache = new LRUCache<Tuple<ICPU, ulong>, Tuple<string, Symbol>>(10000);
@@ -2748,36 +2790,66 @@ namespace Antmicro.Renode.Peripherals.Bus
         {
             public ThreadLocalContext()
             {
-                context = new ThreadLocal<Tuple<IPeripheral, ulong?>>(() => null, true);
+                frames = new ThreadLocal<Frames>(() => new Frames(), true);
                 emptyDisposable.Disable();
             }
 
+            // A stack per thread rather than a new tuple and a closure to
+            // restore it on every access: the same nesting, nothing allocated.
             public IDisposable Initialize(IPeripheral cpu, ulong? initiatorState)
             {
                 if(cpu == null)
                 {
                     return emptyDisposable;
                 }
-                var previousContext = context.Value;
-                context.Value = Tuple.Create(cpu, initiatorState);
-                return DisposableWrapper.New(() =>
-                {
-                    context.Value = previousContext;
-                });
+                var f = frames.Value;
+                f.Push(cpu, initiatorState);
+                return f;
             }
 
             public void Dispose()
             {
-                context.Dispose();
+                frames.Dispose();
             }
 
-            public bool InUse => context.Value != null;
+            public bool InUse => frames.Value.Depth > 0;
 
-            public IPeripheral Initiator => context.Value.Item1;
+            public IPeripheral Initiator => frames.Value.Initiator;
 
-            public ulong? InitiatorState => context.Value.Item2;
+            public ulong? InitiatorState => frames.Value.State;
 
-            private readonly ThreadLocal<Tuple<IPeripheral, ulong?>> context;
+            private readonly ThreadLocal<Frames> frames;
+
+            private sealed class Frames : IDisposable
+            {
+                public void Push(IPeripheral initiator, ulong? state)
+                {
+                    if(Depth == initiators.Length)
+                    {
+                        Array.Resize(ref initiators, Depth * 2);
+                        Array.Resize(ref states, Depth * 2);
+                    }
+                    initiators[Depth] = initiator;
+                    states[Depth] = state;
+                    Depth++;
+                }
+
+                // Pops the frame Push added; each Initialize is disposed once.
+                public void Dispose()
+                {
+                    Depth--;
+                    initiators[Depth] = null;
+                }
+
+                public int Depth { get; private set; }
+
+                public IPeripheral Initiator => initiators[Depth - 1];
+
+                public ulong? State => states[Depth - 1];
+
+                private IPeripheral[] initiators = new IPeripheral[4];
+                private ulong?[] states = new ulong?[4];
+            }
 
             private static readonly DisposableWrapper emptyDisposable = new DisposableWrapper();
         }
@@ -2806,6 +2878,7 @@ namespace Antmicro.Renode.Peripherals.Bus
                     }
                     cpuLocalValues[key] = new Dictionary<StateMask, TValue>();
                     cpuAllAccess[key] = cpuLocalValues[key][StateMask.AllAccess] = defaultFactory();
+                    lastHit = null;
                 }
             }
 
@@ -2878,6 +2951,16 @@ namespace Antmicro.Renode.Peripherals.Bus
 
             public bool TryGetValue(IPeripheral key, ulong? initiatorState, out TValue value)
             {
+                // The last answer, asked again: one CPU in one state makes almost
+                // every access, so this skips the lock and two lookups. Any change
+                // to what is mapped goes through DropCaches or AddContextKey,
+                // which forget it.
+                var hit = lastHit;
+                if(hit != null && ReferenceEquals(hit.Key, key) && hit.State == initiatorState)
+                {
+                    value = hit.Value;
+                    return true;
+                }
                 lock(locker)
                 {
                     if(!initiatorState.HasValue)
@@ -2889,7 +2972,12 @@ namespace Antmicro.Renode.Peripherals.Bus
                         }
                         // Handle reads initiated by peripherals that are never used as a context and thus have no collections.
                         // Then this will fail and it's up to the caller to fall back to the global collection.
-                        return cpuAllAccess.TryGetValue(key, out value);
+                        if(!cpuAllAccess.TryGetValue(key, out value))
+                        {
+                            return false;
+                        }
+                        lastHit = new Hit(key, initiatorState, value);
+                        return true;
                     }
                     if(key != null && !cpuInStateCache.ContainsKey(key))
                     {
@@ -2899,6 +2987,7 @@ namespace Antmicro.Renode.Peripherals.Bus
                     if(cache.TryGetValue(initiatorState.Value, out var cachedValue))
                     {
                         value = cachedValue;
+                        lastHit = new Hit(key, initiatorState, value);
                         return true;
                     }
                     else
@@ -2948,9 +3037,27 @@ namespace Antmicro.Renode.Peripherals.Bus
             {
                 lock(locker)
                 {
+                    lastHit = null;
                     cpuInStateCache.Clear();
                     globalCache.Clear();
                 }
+            }
+
+            [Transient]
+            private volatile Hit lastHit;
+
+            private sealed class Hit
+            {
+                public Hit(IPeripheral key, ulong? state, TValue value)
+                {
+                    Key = key;
+                    State = state;
+                    Value = value;
+                }
+
+                public readonly IPeripheral Key;
+                public readonly ulong? State;
+                public readonly TValue Value;
             }
 
             private readonly Dictionary<IPeripheral, Dictionary<StateMask, TValue>> cpuLocalValues = new Dictionary<IPeripheral, Dictionary<StateMask, TValue>>();

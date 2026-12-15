@@ -2448,8 +2448,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
             public void Initialize()
             {
-                guard.Value = new object();
+                guard.Value = Marker;
             }
+
+            // Only whether the guard is set on this thread is ever asked.
+            private static readonly object Marker = new object();
 
             public void InitializeForWriting(ulong address, SysbusAccessWidth width, ulong value)
             {
