@@ -393,7 +393,13 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     CheckIfOnSynchronizedThread();
                 }
-                this.NoisyLog("IRQ {0}, value {1}", number, value);
+                // Guarded: an interrupt line changes thousands of times a
+                // second, and the arguments are boxed before the call can
+                // decide to drop them.
+                if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                {
+                    this.NoisyLog("IRQ {0}, value {1}", number, value);
+                }
                 // as we are waiting for an interrupt we should, obviously, not mask it
                 if(started && (lastTlibResult == TlibExecutionResult.WaitingForInterrupt || lastTlibResult == TlibExecutionResult.Lockup
                     || !(DisableInterruptsWhileStepping && IsSingleStepMode)))
@@ -406,6 +412,40 @@ namespace Antmicro.Renode.Peripherals.CPU
                 }
             }
         }
+
+        /// <summary>
+        /// Answer 32-bit reads of <paramref name="address"/> from <paramref name="value"/>,
+        /// without calling the model. The caller keeps the word equal to what a read
+        /// returns, and promises that such a read has no side effect.
+        /// </summary>
+        public void AddMmioShadow(ulong address, IntPtr value)
+        {
+            TlibAddMmioShadow(address, (ulong)(long)value);
+        }
+
+        /// <summary>
+        /// Send 32-bit writes to <paramref name="address"/> straight to <paramref name="handler"/>,
+        /// past the bus and its watchpoints and hooks. For a register the firmware
+        /// writes so often that the bus costs more than the write does.
+        /// </summary>
+        public bool AddMmioDirectWrite(ulong address, Action<uint> handler)
+        {
+            var index = TlibAddMmioDirectWrite(address);
+            if(index < 0)
+            {
+                return false;
+            }
+            directWrites[index] = handler;
+            return true;
+        }
+
+        [Export]
+        private void MmioDirectWrite(int index, uint value)
+        {
+            directWrites[index](value);
+        }
+
+        private readonly Action<uint>[] directWrites = new Action<uint>[8];
 
         public void EnableReadCache(ulong accessAddress, ulong lowerAccessCount, ulong upperAccessCount = 0)
         {
@@ -1118,11 +1158,13 @@ namespace Antmicro.Renode.Peripherals.CPU
             this.Log((LogLevel)level, s);
         }
 
-        protected override void DisposeInner(bool silent = false)
+        protected override unsafe void DisposeInner(bool silent = false)
         {
             base.DisposeInner(silent);
             TimeHandle?.Dispose();
             RemoveAllHooks();
+            interruptRequestWord = null;
+            exitRequestWord = null;
             TlibDispose();
             RenodeFreeHostBlocks();
             binder.Dispose();
@@ -1637,19 +1679,44 @@ namespace Antmicro.Renode.Peripherals.CPU
                 irqs = new HashSet<int>();
                 decodedIrqs.Add(decodedInterrupt, irqs);
             }
-            this.Log(LogLevel.Noisy, "Setting CPU IRQ #{0} to {1}", number, state);
+            if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+            {
+                this.Log(LogLevel.Noisy, "Setting CPU IRQ #{0} to {1}", number, state);
+            }
             if(state)
             {
                 irqs.Add(number);
-                TlibSetIrq((int)decodedInterrupt, 1);
+                SetTlibIrq((int)decodedInterrupt, true);
             }
             else
             {
                 irqs.Remove(number);
                 if(irqs.Count == 0)
                 {
-                    TlibSetIrq((int)decodedInterrupt, 0);
+                    SetTlibIrq((int)decodedInterrupt, false);
                 }
+            }
+        }
+
+        // What tlib_set_irq does - handle_interrupt and cpu_reset_interrupt in
+        // exec.c - done here on the same words. An interrupt controller under an
+        // RTOS moves its line several times per context switch, and the call
+        // into the library costs far more than the two atomic operations it makes.
+        private unsafe void SetTlibIrq(int mask, bool state)
+        {
+            if(interruptRequestWord == null)
+            {
+                interruptRequestWord = (int*)(long)TlibGetInterruptRequestAddress();
+                exitRequestWord = (int*)(long)TlibGetExitRequestAddress();
+            }
+            if(state)
+            {
+                Interlocked.Or(ref *interruptRequestWord, mask);
+                Interlocked.CompareExchange(ref *exitRequestWord, ExitRequestInterrupt, 0);
+            }
+            else
+            {
+                Interlocked.And(ref *interruptRequestWord, ~mask);
             }
         }
 
@@ -2359,8 +2426,6 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Import]
         private readonly Func<uint> TlibIsIrqSet;
 
-        [Import]
-        private readonly Action<int, int> TlibSetIrq;
 
         [Import]
         private readonly Action RenodeFreeHostBlocks;
@@ -2388,6 +2453,25 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<ulong, ulong, ulong> TlibEnableReadCache;
+
+        [Import]
+        private readonly Action<ulong, ulong> TlibAddMmioShadow;
+
+        [Import]
+        private readonly Func<ulong, int> TlibAddMmioDirectWrite;
+
+        [Import]
+        private readonly Func<ulong> TlibGetInterruptRequestAddress;
+
+        [Import]
+        private readonly Func<ulong> TlibGetExitRequestAddress;
+
+        // EXIT_REQUEST_INTERRUPT in tlib's exec-all.h.
+        private const int ExitRequestInterrupt = 2;
+        [Transient]
+        private unsafe int* interruptRequestWord;
+        [Transient]
+        private unsafe int* exitRequestWord;
 
         [Import]
         private readonly Action<ulong, ulong, ulong> TlibEnableWriteCache;

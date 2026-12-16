@@ -773,14 +773,21 @@ namespace Antmicro.Renode.Core.Structure.Registers
 
         private bool InvalidTagValues(long offset, ulong originalValue, out string log)
         {
-            ulong allowedValuesMask = 0;
-            ulong allowedValues = 0;
-
-            foreach(var tag in tags.Where(x => x.AllowedValue != null))
+            // Tags only change while the register is being defined: work the
+            // masks out again only when their number has changed.
+            if(tagMasksCount != tags.Count)
             {
-                allowedValuesMask |= BitHelper.CalculateQuadWordMask(tag.Width, tag.Position);
-                allowedValues |= tag.AllowedValue.Value << tag.Position;
+                tagAllowedValuesMask = 0;
+                tagAllowedValues = 0;
+                foreach(var tag in tags.Where(x => x.AllowedValue != null))
+                {
+                    tagAllowedValuesMask |= BitHelper.CalculateQuadWordMask(tag.Width, tag.Position);
+                    tagAllowedValues |= tag.AllowedValue.Value << tag.Position;
+                }
+                tagMasksCount = tags.Count;
             }
+            var allowedValuesMask = tagAllowedValuesMask;
+            var allowedValues = tagAllowedValues;
 
             var invalidBits = (allowedValues ^ originalValue) & allowedValuesMask;
             if(invalidBits == 0)
@@ -866,6 +873,9 @@ namespace Antmicro.Renode.Core.Structure.Registers
         private readonly List<RegisterField> registerFields = new List<RegisterField>();
 
         private readonly List<Tag> tags = new List<Tag>();
+        private int tagMasksCount = -1;
+        private ulong tagAllowedValuesMask;
+        private ulong tagAllowedValues;
 
         private readonly IPeripheral parent;
         private readonly ulong resetValue;

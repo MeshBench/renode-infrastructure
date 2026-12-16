@@ -10,6 +10,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
+using Antmicro.Migrant;
+
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
@@ -136,7 +138,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public uint GetFaultmask(bool secure)
         {
-            return tlibGetFaultmask(secure ? 1u : 0u);
+            if(faultmaskAddress == IntPtr.Zero)
+            {
+                faultmaskAddress = (IntPtr)(long)tlibGetFaultmaskAddress();
+            }
+            return (uint)Marshal.ReadInt32(faultmaskAddress, secure ? 4 : 0);
         }
 
         public bool TryConvertUlongToStateObj(ulong? state, out IContextState stateObj)
@@ -168,7 +174,11 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public uint GetPrimask(bool secure)
         {
-            return tlibGetPrimask(secure ? 1u : 0u);
+            if(primaskAddress == IntPtr.Zero)
+            {
+                primaskAddress = (IntPtr)(long)tlibGetPrimaskAddress();
+            }
+            return (uint)Marshal.ReadInt32(primaskAddress, secure ? 4 : 0);
         }
 
         public void SetIDAURegion(uint regionIndex, uint baseAddress, uint limitAddress, bool enabled, bool nonSecureCallable)
@@ -1393,6 +1403,22 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Func<uint, uint> tlibGetFaultmask;
+
+        // The NVIC reads both masks each time it weighs a pending exception,
+        // several times per interrupt: read them where tlib keeps them (two
+        // banks of uint32 each), not through a call apiece. The CPU state is
+        // allocated once, so the addresses hold for the CPU's lifetime.
+        [Import]
+        private readonly Func<ulong> tlibGetPrimaskAddress;
+
+        [Import]
+        private readonly Func<ulong> tlibGetFaultmaskAddress;
+
+        [Transient]
+        private IntPtr primaskAddress;
+
+        [Transient]
+        private IntPtr faultmaskAddress;
 
         [Import]
         private readonly Func<uint, uint, uint> tlibGetPmsav8Rlar;

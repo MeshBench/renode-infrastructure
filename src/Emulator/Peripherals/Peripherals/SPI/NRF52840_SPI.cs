@@ -163,6 +163,21 @@ namespace Antmicro.Renode.Peripherals.SPI
                 ;
             }
 
+            // Clock rate and mode, which the firmware writes before every
+            // transaction (Arduino's SPI.beginTransaction). Bytes move here
+            // without a clock, so both are kept only to read back - left
+            // undefined, each write logged a warning, two per transaction.
+            Registers.Frequency.Define(this)
+                .WithValueField(0, 32, name: "FREQUENCY")
+            ;
+
+            Registers.Configuration.Define(this)
+                .WithFlag(0, name: "ORDER")
+                .WithFlag(1, name: "CPHA")
+                .WithFlag(2, name: "CPOL")
+                .WithReservedBits(3, 29)
+            ;
+
             Registers.Enable.Define(this)
                 .WithValueField(0, 4,
                     valueProviderCallback: _ => enabled ? 1 : 0u,
