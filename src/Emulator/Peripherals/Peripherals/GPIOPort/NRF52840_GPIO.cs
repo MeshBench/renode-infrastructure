@@ -361,6 +361,15 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                         return;
                     }
 
+                    if(value == PinDirection.Output)
+                    {
+                        // What drives the pin from outside is still there while
+                        // firmware drives it too, and is what it reads once it
+                        // lets go. Without this the buffer held whatever it held
+                        // at reset - low - and a button on a pull-up that the
+                        // firmware borrowed as an output came back held down.
+                        bufferedInputValue = Parent.State[Id];
+                    }
                     direction = value;
                     if(direction == PinDirection.Input)
                     {
