@@ -373,7 +373,12 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                     direction = value;
                     if(direction == PinDirection.Input)
                     {
-                        InputValue = bufferedInputValue;
+                        // A pin nothing outside has ever driven goes back to
+                        // reading its pull, not a level nobody set.
+                        if(everSet)
+                        {
+                            InputValue = bufferedInputValue;
+                        }
                     }
                     else
                     {
