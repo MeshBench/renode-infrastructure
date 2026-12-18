@@ -40,6 +40,7 @@ EXTERNAL_AS(uint64_t, ReadQuadWordFromBus, tlib_read_quad_word, uint64_t, uint64
 EXTERNAL_AS(void, WriteByteToBus, tlib_write_byte, uint64_t, uint64_t, uint64_t)
 EXTERNAL_AS(void, WriteWordToBus, tlib_write_word, uint64_t, uint64_t, uint64_t)
 EXTERNAL_AS(void, WriteDoubleWordToBus, tlib_write_double_word, uint64_t, uint64_t, uint64_t)
+EXTERNAL_AS(void, MmioDirectWrite, tlib_mmio_direct_write, int32_t, uint32_t)
 EXTERNAL_AS(void, WriteQuadWordToBus, tlib_write_quad_word, uint64_t, uint64_t, uint64_t)
 
 EXTERNAL_AS(uint64_t, GetTotalElapsedCycles, tlib_get_total_elapsed_cycles)

@@ -44,6 +44,8 @@ typedef struct {
 
 static host_memory_block_lists_t *lists;
 
+void phys_ram_memo_invalidate(void);
+
 static void move_to_head(list_node_t** head, list_node_t* node)
 {
     if(*head == node)
@@ -109,6 +111,7 @@ static void free_list(host_memory_block_lists_t **lists)
 
 void renode_set_host_blocks(host_memory_block_packed_t *blocks, int count)
 {
+  phys_ram_memo_invalidate();
   int i;
   host_memory_block_lists_t *old_mappings;
   host_memory_block_lists_t *new_mappings;
@@ -156,6 +159,7 @@ EXC_VOID_2(renode_set_host_blocks, host_memory_block_packed_t *, blocks, int, co
 
 void renode_free_host_blocks()
 {
+    phys_ram_memo_invalidate();
     free_list(&lists);
 }
 

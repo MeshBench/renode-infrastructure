@@ -289,6 +289,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
 #pragma warning disable 649
         [Import]
+        private readonly Action<int> TlibSetSevLocalOnly;
+
+        [Import]
         public Func<uint> TlibGetExceptionVectorAddress;
 
         [Import]
@@ -442,8 +445,17 @@ namespace Antmicro.Renode.Peripherals.CPU
         private void SetSystemEvent(int value)
         {
             var flag = value != 0;
+            var cpus = machine.SystemBus.GetCPUs().OfType<Arm>().ToArray();
 
-            foreach(var cpu in machine.SystemBus.GetCPUs().OfType<Arm>())
+            // With no other CPU to reach, SEV only sets this CPU's own event
+            // register, which tlib can do itself: an idle loop of SEV; WFE; WFE
+            // otherwise lands here a hundred thousand times a second.
+            if(flag && cpus.Length == 1 && cpus[0] == this)
+            {
+                TlibSetSevLocalOnly(1);
+            }
+
+            foreach(var cpu in cpus)
             {
                 cpu.SetEventFlag(flag);
             }

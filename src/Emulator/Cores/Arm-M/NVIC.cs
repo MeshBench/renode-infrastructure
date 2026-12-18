@@ -34,7 +34,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             mapper = new RegisterMapper(this.GetType());
             priorities = new ExceptionSimpleArray<byte>();
             activeIRQs = new Stack<int>();
-            pendingIRQs = new SortedSet<int>();
+            pendingIRQs = new PendingSet();
             this.machine = machine;
             this.priorityMask = priorityMask;
             defaultHaltSystickOnDeepSleep = haltSystickOnDeepSleep;
@@ -85,8 +85,9 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 var preemptNeeded = activeIRQs.Count != 0;
                 int? result = null;
 
-                foreach(int i in pendingIRQs)
+                for(var k = 0; k < pendingIRQs.Count; k++)
                 {
+                    var i = pendingIRQs[k];
                     if(isLockedUp && i != (int)SystemException.NMI)
                     {
                         continue;
@@ -108,13 +109,16 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     }
                     else
                     {
-                        this.NoisyLog("IRQ {0} preempts {1}.", ExceptionToString(result.Value), ExceptionToString(activeTop));
+                        if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                        {
+                            this.NoisyLog("IRQ {0} preempts {1}.", ExceptionToString(result.Value), ExceptionToString(activeTop));
+                        }
                     }
                 }
 
                 if(result == null)
                 {
-                    IRQ.Set(false);
+                    SetIrqLine(false);
                     maskedInterruptPresent = false;
                     return null;
                 }
@@ -124,13 +128,26 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 // WFI ignores PRIMASK, but it must still account for active
                 // exceptions, BASEPRI, and FAULTMASK (rule RHRMJ).
                 var canWakeFromWfi = groupPriority < GetExecutionPriority(ignorePrimask: true);
-                IRQ.Set(canBecomeActive);
+                SetIrqLine(canBecomeActive);
 
                 // This field has side-effects, and can cause Cortex-M CPU running in another thread to exit WFI immediately.
                 // Make absolutely sure to execute last, after updating `IRQ`.
                 maskedInterruptPresent = canWakeFromWfi;
 
                 return result;
+            }
+        }
+
+        // Every exception entry, return and BASEPRI write lands here, and the line
+        // seldom moves; GPIO.Set and GPIO.IsSet both take its lock to find that
+        // out. irqLine follows every write this class makes to IRQ, and nothing
+        // else drives it.
+        private void SetIrqLine(bool value)
+        {
+            if(irqLine != value)
+            {
+                irqLine = value;
+                IRQ.Set(value);
             }
         }
 
@@ -145,7 +162,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         public void OnGPIO(int number, bool value)
         {
             number += 16; // because this is HW interrupt
-            this.NoisyLog("External IRQ {0}: {1}", number, value);
+            if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+            {
+                this.NoisyLog("External IRQ {0}: {1}", number, value);
+            }
             int? pendingInterrupt = null;
             lock(irqs)
             {
@@ -180,7 +200,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         {
             lock(irqs)
             {
-                this.NoisyLog("Internal IRQ {0}.", ExceptionToString(number));
+                if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                {
+                    this.NoisyLog("Internal IRQ {0}.", ExceptionToString(number));
+                }
                 SetPending(number);
                 FindPendingInterrupt();
             }
@@ -425,7 +448,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 Lockup.Set(value);
                 if(value)
                 {
-                    IRQ.Unset();
+                    SetIrqLine(false);
                 }
                 FindPendingInterrupt();
             }
@@ -483,11 +506,14 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                     irqs[result] |= IRQState.Active;
                     irqs[result] &= ~IRQState.Pending;
                     pendingIRQs.Remove(result);
-                    this.NoisyLog("Acknowledged IRQ {0}.", ExceptionToString(result));
+                    if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                    {
+                        this.NoisyLog("Acknowledged IRQ {0}.", ExceptionToString(result));
+                    }
                     activeIRQs.Push(result);
                 }
                 // at this point we can surely deactivate interrupt, because the best was chosen
-                IRQ.Set(false);
+                SetIrqLine(false);
                 return pendingIrq;
             }
         }
@@ -502,6 +528,23 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         public void WriteDoubleWord(long offset, uint value, bool isSecure)
         {
+            // PENDSVSET and nothing else is how an RTOS yields, and FreeRTOS on
+            // these boards does it on every pass of its loop. Every other ICSR
+            // field ignores a zero, so this is exactly what the register
+            // collection would do, without walking its fields to find it.
+            if(offset == (long)Registers.InterruptControlState && !icsrDirectTried)
+            {
+                RegisterIcsrDirectWrite();
+            }
+            if(offset == (long)Registers.InterruptControlState && value == PendSvSetOnly)
+            {
+                lock(RegisterCollection)
+                {
+                    isNextAccessSecure = isSecure;
+                    SetPendingIRQ((int)(isSecure ? SystemException.PendSV_S : SystemException.PendSV));
+                }
+                return;
+            }
             if(offset >= SetEnableStart && offset < SetEnableEnd)
             {
                 EnableOrDisableInterrupt((int)offset - SetEnableStart, value, true, isSecure);
@@ -697,7 +740,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         public void WriteDoubleWord(long offset, uint value)
         {
-            WriteDoubleWord(offset, value, IsCurrentCPUInSecureState(out var _));
+            WriteDoubleWord(offset, value, IsCurrentAccessSecure());
         }
 
         [ConnectionRegion("NonSecure")]
@@ -818,7 +861,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         public uint ReadDoubleWord(long offset)
         {
-            return ReadDoubleWord(offset, IsCurrentCPUInSecureState(out var _));
+            return ReadDoubleWord(offset, IsCurrentAccessSecure());
         }
 
         public string OffsetToString(long offset) => mapper.ToString(offset);
@@ -836,6 +879,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             systick.SecureVal?.Reset();
 
             IRQ.Unset();
+            irqLine = false;
             SystemResetRequest.Unset();
             InSleep.Unset();
             InDeepSleep.Unset();
@@ -1028,7 +1072,18 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             return (int)(offset + (externalInterrupt ? 16 : 0));
         }
 
+        // Log arguments are built whether or not the line is logged, and the
+        // exception paths build these on every interrupt: name each number once.
         private static string ExceptionToString(int exception)
+        {
+            if(exception < 0 || exception >= exceptionNames.Length)
+            {
+                return NameException(exception);
+            }
+            return exceptionNames[exception] ??= NameException(exception);
+        }
+
+        private static string NameException(int exception)
         {
             if(Enum.IsDefined(typeof(SystemException), exception))
             {
@@ -1037,6 +1092,8 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             // Otherwise, it's an external Hard IRQ.
             return $"HardwareIRQ#{exception - ((int)SystemException.SysTick) - 1} ({exception})";
         }
+
+        private static readonly string[] exceptionNames = new string[1024];
 
         private void DefineRegisters()
         {
@@ -2250,7 +2307,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         private void SetPending(int i, bool synchronous = false)
         {
-            this.DebugLog("Set pending IRQ {0}.", ExceptionToString(i));
+            if(Logger.MinimumLogLevel <= LogLevel.Debug)
+            {
+                this.DebugLog("Set pending IRQ {0}.", ExceptionToString(i));
+            }
             i = EscalateToHardFault(i, synchronous);
             SetPendingWithoutEscalation(i);
         }
@@ -2409,17 +2469,26 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             activeIRQs.Pop();
             if((currentIRQ & IRQState.Running) > 0)
             {
-                this.NoisyLog("Completed IRQ {0} active -> pending.", ExceptionToString(number));
+                if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                {
+                    this.NoisyLog("Completed IRQ {0} active -> pending.", ExceptionToString(number));
+                }
                 irqs[number] |= IRQState.Pending;
                 pendingIRQs.Add(number);
             }
             else if((currentIRQ & IRQState.Pending) != 0)
             {
-                this.NoisyLog("Completed IRQ {0} active -> pending.", number);
+                if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                {
+                    this.NoisyLog("Completed IRQ {0} active -> pending.", number);
+                }
             }
             else
             {
-                this.NoisyLog("Completed IRQ {0} active -> inactive.", ExceptionToString(number));
+                if(Logger.MinimumLogLevel <= LogLevel.Noisy)
+                {
+                    this.NoisyLog("Completed IRQ {0} active -> inactive.", ExceptionToString(number));
+                }
             }
         }
 
@@ -2720,6 +2789,18 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
          * otherwise this will return `false` - also for CPUs with disabled TrustZone
          * or for Monitor access. If the CPU was not the originator (e.g. Monitor), then `currentCpu` will be `null`
          */
+        // An NVIC belongs to its core, and a core without TrustZone has no
+        // secure state to be in: no need to look up which CPU is asking. The
+        // firmware's yield writes ICSR a hundred thousand times a second.
+        private bool IsCurrentAccessSecure()
+        {
+            if(cpu != null && !cpu.TrustZoneEnabled)
+            {
+                return false;
+            }
+            return IsCurrentCPUInSecureState(out var _);
+        }
+
         private bool IsCurrentCPUInSecureState(out ICPU currentCpu)
         {
             currentCpu = null;
@@ -2760,7 +2841,73 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
         // The interrupt is enabled, either if it's NOT present in the Dictionary, or it's present and has the value set to true.
         private readonly Dictionary<SystemException, bool> interruptEnabled;
-        private readonly ISet<int> pendingIRQs;
+        private readonly PendingSet pendingIRQs;
+
+        private const uint PendSvSetOnly = 1u << 28;
+        private bool irqLine;
+
+        // ICSR writes come straight from the CPU rather than through the bus:
+        // the bus's lookups, context and watchpoint checks cost more than the
+        // write, which an RTOS makes on every yield.
+        private void RegisterIcsrDirectWrite()
+        {
+            icsrDirectTried = true;
+            if(cpu == null)
+            {
+                return;
+            }
+            var at = machine.GetSystemBus(this).GetRegistrationPoints(this).OrderBy(r => r.Range.StartAddress).FirstOrDefault();
+            if(at == null)
+            {
+                return;
+            }
+            cpu.AddMmioDirectWrite(at.Range.StartAddress + (ulong)Registers.InterruptControlState,
+                value => WriteDoubleWord((long)Registers.InterruptControlState, value));
+        }
+
+        private bool icsrDirectTried;
+
+        // The pending exception numbers in ascending order, which is the order the
+        // SortedSet this replaces gave. Searched on every write to ICSR, BASEPRI and
+        // every acknowledge and completion, hundreds of thousands of times a second
+        // under an RTOS that yields through PendSV; enumerating a SortedSet through
+        // ISet allocated twice per search. It rarely holds more than a few entries,
+        // so a sorted list is also the faster structure.
+        private sealed class PendingSet
+        {
+            public int Count => items.Count;
+
+            public int this[int index] => items[index];
+
+            public bool Add(int number)
+            {
+                var at = items.BinarySearch(number);
+                if(at >= 0)
+                {
+                    return false;
+                }
+                items.Insert(~at, number);
+                return true;
+            }
+
+            public bool Remove(int number)
+            {
+                var at = items.BinarySearch(number);
+                if(at < 0)
+                {
+                    return false;
+                }
+                items.RemoveAt(at);
+                return true;
+            }
+
+            public void Clear()
+            {
+                items.Clear();
+            }
+
+            private readonly List<int> items = new List<int>();
+        }
         private readonly Stack<int> activeIRQs;
         private readonly IMachine machine;
         private readonly Action resetMachine;

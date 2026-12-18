@@ -284,7 +284,14 @@ namespace Antmicro.Renode.Core
 
         public bool ContainsOverlappingRange(Range range)
         {
-            return ranges.Any(existingRange => existingRange.Intersects(range));
+            foreach(var existingRange in ranges)
+            {
+                if(existingRange.Intersects(range))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public bool ContainsWholeRange(Range range)

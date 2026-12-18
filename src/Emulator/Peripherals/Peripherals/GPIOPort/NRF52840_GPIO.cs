@@ -38,14 +38,52 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             {
                 pin.Reset();
             }
+            RefreshShadow();
 
             detectState = false;
         }
 
         public uint ReadDoubleWord(long offset)
         {
+            if(!shadowTried && (offset == (long)Registers.In || offset == (long)Registers.Direction))
+            {
+                RegisterShadow();
+            }
             return RegistersCollection.Read(offset);
         }
+
+        // IN and DIR are what firmware polls: Arduino's digitalRead reads both, and
+        // MeshCore's loop calls it on every pass, tens of millions of times a run.
+        // Neither read has a side effect, so the CPU answers them from these two
+        // words, which every change to a pin rewrites, and skips the bus.
+        private void RegisterShadow()
+        {
+            shadowTried = true;
+            var bus = machine.GetSystemBus(this);
+            var at = bus.GetRegistrationPoints(this).FirstOrDefault();
+            var cpu = bus.GetCPUs().OfType<Antmicro.Renode.Peripherals.CPU.TranslationCPU>().FirstOrDefault();
+            if(at == null || cpu == null)
+            {
+                return;
+            }
+            shadow = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
+            RefreshShadow();
+            cpu.AddMmioShadow(at.Range.StartAddress + (ulong)Registers.In, shadow);
+            cpu.AddMmioShadow(at.Range.StartAddress + (ulong)Registers.Direction, shadow + 4);
+        }
+
+        internal void RefreshShadow()
+        {
+            if(shadow == IntPtr.Zero)
+            {
+                return;
+            }
+            System.Runtime.InteropServices.Marshal.WriteInt32(shadow, 0, (int)PinsAsValue(pin => pin.InputValue));
+            System.Runtime.InteropServices.Marshal.WriteInt32(shadow, 4, (int)PinsAsValue(pin => pin.Direction == PinDirection.Output));
+        }
+
+        private bool shadowTried;
+        private IntPtr shadow;
 
         public void WriteDoubleWord(long offset, uint value)
         {
@@ -72,57 +110,62 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
         private void DefineRegisters()
         {
+            // Each register is one 32-bit field, not 32 one-bit fields: firmware
+            // polls these in its idle loop (Arduino's digitalRead reads DIR, then
+            // IN or OUT), and every field costs its own callbacks on each access.
+            // A write still reaches every pin, lowest first, as the per-bit
+            // callbacks did.
             Registers.Out.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].OutputValue,
-                    writeCallback: (id, _, val) => Pins[id].OutputValue = val)
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.OutputValue),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) => pin.OutputValue = bit))
             ;
 
             Registers.OutSet.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].OutputValue,
-                    writeCallback: (id, _, val) =>
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.OutputValue),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) =>
                     {
-                        if(val)
+                        if(bit)
                         {
-                            Pins[id].OutputValue = true;
+                            pin.OutputValue = true;
                         }
-                    })
+                    }))
             ;
 
             Registers.OutClear.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].OutputValue,
-                    writeCallback: (id, _, val) =>
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.OutputValue),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) =>
                     {
-                        if(val)
+                        if(bit)
                         {
-                            Pins[id].OutputValue = false;
+                            pin.OutputValue = false;
                         }
-                    })
+                    }))
             ;
 
             Registers.In.Define(this)
-                .WithFlags(0, NumberOfPins, FieldMode.Read,
-                    valueProviderCallback: (id, _) => Pins[id].InputValue)
+                .WithValueField(0, NumberOfPins, FieldMode.Read,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.InputValue))
             ;
 
             Registers.Direction.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].Direction == PinDirection.Output,
-                    writeCallback: (id, _, val) => Pins[id].Direction = val ? PinDirection.Output : PinDirection.Input)
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.Direction == PinDirection.Output),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) => pin.Direction = bit ? PinDirection.Output : PinDirection.Input))
             ;
 
             Registers.DirectionSet.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].Direction == PinDirection.Output,
-                    writeCallback: (id, _, val) => { if(val) Pins[id].Direction = PinDirection.Output; })
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.Direction == PinDirection.Output),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) => { if(bit) pin.Direction = PinDirection.Output; }))
             ;
 
             Registers.DirectionClear.Define(this)
-                .WithFlags(0, NumberOfPins,
-                    valueProviderCallback: (id, _) => Pins[id].Direction == PinDirection.Output,
-                    writeCallback: (id, _, val) => { if(val) Pins[id].Direction = PinDirection.Input; })
+                .WithValueField(0, NumberOfPins,
+                    valueProviderCallback: _ => PinsAsValue(pin => pin.Direction == PinDirection.Output),
+                    writeCallback: (_, value) => ForEachPin(value, (pin, bit) => { if(bit) pin.Direction = PinDirection.Input; }))
             ;
 
             Registers.Latch.Define(this)
@@ -203,6 +246,27 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
         private bool detectState;
 
+        private ulong PinsAsValue(Func<Pin, bool> bit)
+        {
+            ulong value = 0;
+            for(var id = 0; id < NumberOfPins; id++)
+            {
+                if(bit(Pins[id]))
+                {
+                    value |= 1UL << id;
+                }
+            }
+            return value;
+        }
+
+        private void ForEachPin(ulong value, Action<Pin, bool> apply)
+        {
+            for(var id = 0; id < NumberOfPins; id++)
+            {
+                apply(Pins[id], ((value >> id) & 1) != 0);
+            }
+        }
+
         private const int NumberOfPins = 32;
 
         public class Pin
@@ -237,6 +301,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
                     Parent.NoisyLog("Setting pin {0} output to {1}", Id, value);
                     Parent.Connections[Id].Set(value);
+                    Parent.RefreshShadow();
                 }
             }
 
@@ -246,7 +311,12 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
                 set
                 {
-                    everSet = true;
+                    if(!everSet)
+                    {
+                        // From here the pin reads its state, not its pull.
+                        everSet = true;
+                        Parent.RefreshShadow();
+                    }
 
                     if(Direction != PinDirection.Input)
                     {
@@ -262,6 +332,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
                     Parent.NoisyLog("Setting pin {0} input to {1}", Id, value);
                     Parent.State[Id] = value;
+                    Parent.RefreshShadow();
                     Parent.PinChanged(this, value);
                     Parent.UpdateDetect();
                 }
@@ -269,7 +340,15 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
             // This property is needed as the pull-up and pull-down should be
             // able to override Pin state not matter Direction it is set to.
-            public bool DefaultValue { get; set; }
+            public bool DefaultValue
+            {
+                get => defaultValue;
+                set
+                {
+                    defaultValue = value;
+                    Parent.RefreshShadow();
+                }
+            }
 
             public PinDirection Direction
             {
@@ -282,15 +361,30 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                         return;
                     }
 
+                    if(value == PinDirection.Output)
+                    {
+                        // What drives the pin from outside is still there while
+                        // firmware drives it too, and is what it reads once it
+                        // lets go. Without this the buffer held whatever it held
+                        // at reset - low - and a button on a pull-up that the
+                        // firmware borrowed as an output came back held down.
+                        bufferedInputValue = Parent.State[Id];
+                    }
                     direction = value;
                     if(direction == PinDirection.Input)
                     {
-                        InputValue = bufferedInputValue;
+                        // A pin nothing outside has ever driven goes back to
+                        // reading its pull, not a level nobody set.
+                        if(everSet)
+                        {
+                            InputValue = bufferedInputValue;
+                        }
                     }
                     else
                     {
                         OutputValue = bufferedOutputValue;
                     }
+                    Parent.RefreshShadow();
                 }
             }
 
@@ -324,7 +418,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             {
                 if(Direction == PinDirection.Output)
                 {
-                    return Parent.Connections[Id].IsSet;
+                    return (connection ??= Parent.Connections[Id]).IsSet;
                 }
                 else
                 {
@@ -332,7 +426,9 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 }
             }
 
+            private IGPIO connection;
             private bool everSet;
+            private bool defaultValue;
             private bool bufferedInputValue;
             private bool bufferedOutputValue;
             private PinDirection direction;

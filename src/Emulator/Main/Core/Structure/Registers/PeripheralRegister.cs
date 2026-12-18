@@ -548,7 +548,10 @@ namespace Antmicro.Renode.Core.Structure.Registers
             }
             var baseValue = UnderlyingValue;
             var valueToRead = UnderlyingValue;
-            var changedFields = new List<RegisterField>();
+            // Allocated only when a field changes: a register read is on the
+            // path of every load the firmware makes from a peripheral, and an
+            // idle loop polling a GPIO makes hundreds a millisecond.
+            List<RegisterField> changedFields = null;
             foreach(var registerField in registerFields)
             {
                 if(!registerField.FieldMode.IsReadable())
@@ -560,26 +563,29 @@ namespace Antmicro.Renode.Core.Structure.Registers
                    && BitHelper.AreAnyBitsSet(UnderlyingValue, registerField.Position, registerField.Width))
                 {
                     BitHelper.ClearBits(ref UnderlyingValue, registerField.Position, registerField.Width);
-                    changedFields.Add(registerField);
+                    (changedFields ??= new List<RegisterField>()).Add(registerField);
                 }
                 if(registerField.FieldMode.IsFlagSet(FieldMode.ReadToSet)
                    && !BitHelper.AreAllBitsSet(UnderlyingValue, registerField.Position, registerField.Width))
                 {
                     BitHelper.SetBits(ref UnderlyingValue, registerField.Position, registerField.Width);
-                    changedFields.Add(registerField);
+                    (changedFields ??= new List<RegisterField>()).Add(registerField);
                 }
             }
             foreach(var registerField in registerFields)
             {
                 registerField.CallReadHandler(baseValue, UnderlyingValue);
             }
-            foreach(var changedRegister in changedFields.Distinct())
+            if(changedFields != null)
             {
-                changedRegister.CallChangeHandler(baseValue, UnderlyingValue);
+                foreach(var changedRegister in changedFields.Distinct())
+                {
+                    changedRegister.CallChangeHandler(baseValue, UnderlyingValue);
+                }
             }
 
             CallReadHandlers(baseValue, UnderlyingValue);
-            if(changedFields.Any())
+            if(changedFields != null)
             {
                 CallChangeHandlers(baseValue, UnderlyingValue);
             }
@@ -591,7 +597,7 @@ namespace Antmicro.Renode.Core.Structure.Registers
         {
             var baseValue = UnderlyingValue;
             var difference = UnderlyingValue ^ value;
-            var changedRegisters = new List<RegisterField>();
+            List<RegisterField> changedRegisters = null;
             foreach(var registerField in registerFields)
             {
                 //switch is OK, because write modes are exclusive.
@@ -601,7 +607,7 @@ namespace Antmicro.Renode.Core.Structure.Registers
                     if(BitHelper.AreAnyBitsSet(difference, registerField.Position, registerField.Width))
                     {
                         BitHelper.UpdateWith(ref UnderlyingValue, value, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.Set:
@@ -609,28 +615,28 @@ namespace Antmicro.Renode.Core.Structure.Registers
                     if(BitHelper.AreAnyBitsSet(setRegisters, registerField.Position, registerField.Width))
                     {
                         BitHelper.OrWith(ref UnderlyingValue, setRegisters, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.Toggle:
                     if(BitHelper.AreAnyBitsSet(value, registerField.Position, registerField.Width))
                     {
                         BitHelper.XorWith(ref UnderlyingValue, value, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteOneToClear:
                     if(BitHelper.AreAnyBitsSet((~difference & value), registerField.Position, registerField.Width))
                     {
                         BitHelper.AndWithNot(ref UnderlyingValue, value, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteZeroToClear:
                     if(BitHelper.AreAnyBitsSet((difference & UnderlyingValue), registerField.Position, registerField.Width))
                     {
                         BitHelper.AndWithNot(ref UnderlyingValue, ~value, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteZeroToSet:
@@ -638,28 +644,28 @@ namespace Antmicro.Renode.Core.Structure.Registers
                     if(BitHelper.AreAnyBitsSet(negSetRegisters, registerField.Position, registerField.Width))
                     {
                         BitHelper.OrWith(ref UnderlyingValue, negSetRegisters, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteZeroToToggle:
                     if(BitHelper.AreAnyBitsSet(~value, registerField.Position, registerField.Width))
                     {
                         BitHelper.XorWith(ref UnderlyingValue, ~value, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteToClear:
                     if(BitHelper.AreAnyBitsSet(UnderlyingValue, registerField.Position, registerField.Width))
                     {
                         BitHelper.ClearBits(ref UnderlyingValue, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 case FieldMode.WriteToSet:
                     if(!BitHelper.AreAllBitsSet(UnderlyingValue, registerField.Position, registerField.Width))
                     {
                         BitHelper.SetBits(ref UnderlyingValue, registerField.Position, registerField.Width);
-                        changedRegisters.Add(registerField);
+                        (changedRegisters ??= new List<RegisterField>()).Add(registerField);
                     }
                     break;
                 }
@@ -668,13 +674,16 @@ namespace Antmicro.Renode.Core.Structure.Registers
             {
                 registerField.CallWriteHandler(baseValue, value);
             }
-            foreach(var changedRegister in changedRegisters.Distinct())
+            if(changedRegisters != null)
             {
-                changedRegister.CallChangeHandler(baseValue, UnderlyingValue);
+                foreach(var changedRegister in changedRegisters.Distinct())
+                {
+                    changedRegister.CallChangeHandler(baseValue, UnderlyingValue);
+                }
             }
 
             CallWriteHandlers(baseValue, value);
-            if(changedRegisters.Any())
+            if(changedRegisters != null)
             {
                 CallChangeHandlers(baseValue, UnderlyingValue);
             }
@@ -764,14 +773,21 @@ namespace Antmicro.Renode.Core.Structure.Registers
 
         private bool InvalidTagValues(long offset, ulong originalValue, out string log)
         {
-            ulong allowedValuesMask = 0;
-            ulong allowedValues = 0;
-
-            foreach(var tag in tags.Where(x => x.AllowedValue != null))
+            // Tags only change while the register is being defined: work the
+            // masks out again only when their number has changed.
+            if(tagMasksCount != tags.Count)
             {
-                allowedValuesMask |= BitHelper.CalculateQuadWordMask(tag.Width, tag.Position);
-                allowedValues |= tag.AllowedValue.Value << tag.Position;
+                tagAllowedValuesMask = 0;
+                tagAllowedValues = 0;
+                foreach(var tag in tags.Where(x => x.AllowedValue != null))
+                {
+                    tagAllowedValuesMask |= BitHelper.CalculateQuadWordMask(tag.Width, tag.Position);
+                    tagAllowedValues |= tag.AllowedValue.Value << tag.Position;
+                }
+                tagMasksCount = tags.Count;
             }
+            var allowedValuesMask = tagAllowedValuesMask;
+            var allowedValues = tagAllowedValues;
 
             var invalidBits = (allowedValues ^ originalValue) & allowedValuesMask;
             if(invalidBits == 0)
@@ -857,6 +873,9 @@ namespace Antmicro.Renode.Core.Structure.Registers
         private readonly List<RegisterField> registerFields = new List<RegisterField>();
 
         private readonly List<Tag> tags = new List<Tag>();
+        private int tagMasksCount = -1;
+        private ulong tagAllowedValuesMask;
+        private ulong tagAllowedValues;
 
         private readonly IPeripheral parent;
         private readonly ulong resetValue;

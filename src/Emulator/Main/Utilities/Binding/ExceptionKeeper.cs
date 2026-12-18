@@ -21,11 +21,20 @@ namespace Antmicro.Renode.Utilities.Binding
             // Otherwise exception's stacktrace changes when it's rethrown.
             var dispatchInfo = ExceptionDispatchInfo.Capture(e);
             exceptions.Value.Add(dispatchInfo);
+            Interlocked.Increment(ref kept);
         }
 
         public void ThrowExceptions()
         {
-            if(!exceptions.Value.Any())
+            // Called after every native call, and almost never with anything to
+            // throw: one shared counter answers that without the thread-local
+            // lookup. A thread that sees another thread's count goes on to read
+            // its own list, which is the old path and still correct.
+            if(Volatile.Read(ref kept) == 0)
+            {
+                return;
+            }
+            if(exceptions.Value.Count == 0)
             {
                 return;
             }
@@ -45,6 +54,7 @@ namespace Antmicro.Renode.Utilities.Binding
             }
             finally
             {
+                Interlocked.Add(ref kept, -exceptions.Value.Count);
                 exceptions.Value.Clear();
             }
         }
@@ -56,6 +66,8 @@ namespace Antmicro.Renode.Utilities.Binding
                 Console.WriteLine(exception.SourceException);
             }
         }
+
+        private int kept;
 
         private readonly ThreadLocal<List<ExceptionDispatchInfo>> exceptions = new ThreadLocal<List<ExceptionDispatchInfo>>(() => new List<ExceptionDispatchInfo>());
     }
