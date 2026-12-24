@@ -782,11 +782,12 @@ namespace Antmicro.Renode.Peripherals.CPU
                     // as otherwise it would overflow further down in ExecuteInstructions
                     toExecute = Math.Min(toExecute, int.MaxValue);
                     var result = ExecutionResult.Ok;
+                    var executed = 0UL;
                     if(toExecute > 0)
                     {
                         this.Trace($"Asking CPU to execute {toExecute} instructions");
 
-                        result = ExecuteInstructions(toExecute, out var executed);
+                        result = ExecuteInstructions(toExecute, out executed);
                         this.Trace($"CPU executed {executed} instructions and returned {result}");
                         machine.Profiler?.Log(new InstructionEntry(machine.SystemBus.GetCPUSlot(this), ExecutedInstructions));
                         ReportProgress(executed);
@@ -798,6 +799,14 @@ namespace Antmicro.Renode.Peripherals.CPU
 
                     if(result == ExecutionResult.WaitingForInterrupt)
                     {
+                        // The answer is from before the progress was reported, and reporting it
+                        // may have fired a timer whose interrupt ends the wait. Skipping on the old
+                        // answer delays that interrupt to the next limit, so the CPU is asked again:
+                        // one that is still waiting executes nothing, and only then is time skipped.
+                        if(executed > 0 && !InDebugMode && !neverWaitForInterrupt)
+                        {
+                            continue;
+                        }
                         if(!InDebugMode && !neverWaitForInterrupt)
                         {
                             this.Trace();
