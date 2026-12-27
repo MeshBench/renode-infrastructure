@@ -891,6 +891,10 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
             canResetOnlyFromSecure = false;
             deepSleepOnlyFromSecure = false;
             binaryPointPosition.Reset();
+            // The core clears its own copy. Left here, a reset asked for inside a
+            // critical section kept masking whatever ran next, and its first SVC
+            // escalated to HardFault.
+            basepri.Reset();
             hardFaultForced = false;
         }
 
